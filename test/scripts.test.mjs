@@ -3,10 +3,14 @@ import test from "node:test";
 
 import {
   CAPITOL_SWITCHBOARD,
+  formatTable,
   lookupCongress,
   matchLegislators,
+  matchStateLegislators,
   normalizeDistrictNumber,
+  parseArgs as parseLookupArgs,
   parseCensusResponse,
+  parseCsv,
   parseZiplookHtml,
 } from "../skills/call-congress/scripts/lookup-congress.mjs";
 
@@ -265,6 +269,258 @@ test("lookup-congress falls back to ZIP lookup when Census Geocoder returns no m
   assert.equal(result.state, "VA");
   assert.equal(result.representatives[0].name, "Jennifer L. McClellan");
   assert.match(result.note, /Fell back to 5-digit ZIP lookup/);
+});
+
+const FIXTURE_VA_OPENSTATES_CSV = [
+  "id,name,current_party,current_district,current_chamber,email,links,capitol_address,capitol_voice,district_address,district_voice",
+  'ocd-person/va-78,Betsy Carr,Democratic,78,lower,delbcarr@house.virginia.gov,"https://example.org/betsy;https://house.vga.virginia.gov/members/H0212","900 E. Main St., Richmond, VA 23219",804-698-1078,,',
+  'ocd-person/va-14,Lamont Bagby,Democratic,14,upper,lbagby@senate.virginia.gov,https://apps.senate.virginia.gov/Senator/memberpage.php?id=S114,,804-698-7514,"1000 Bank St, Richmond, VA 23219",804-555-0114',
+  'ocd-person/va-99,Other Member,Republican,99,lower,other@house.virginia.gov,https://house.vga.virginia.gov/members/H0999,,,,',
+].join("\n");
+
+test("lookup-congress parseCsv handles quoted commas and escaped double quotes", () => {
+  const csv = [
+    "id,name,district_address,notes",
+    'ocd-person/ca-1,"Jane ""Jay"" Doe","7575 Metropolitan Drive Suite 100, San Diego, CA 92108","Office, Suite ""A"""',
+    "ocd-person/ca-2,John Smith,123 Main St,Plain",
+  ].join("\r\n");
+
+  const rows = parseCsv(csv);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].id, "ocd-person/ca-1");
+  assert.equal(rows[0].name, 'Jane "Jay" Doe');
+  assert.equal(
+    rows[0].district_address,
+    "7575 Metropolitan Drive Suite 100, San Diego, CA 92108",
+  );
+  assert.equal(rows[0].notes, 'Office, Suite "A"');
+  assert.equal(rows[1].name, "John Smith");
+  assert.equal(rows[1].district_address, "123 Main St");
+});
+
+test("lookup-congress extracts federal House plus State House and State Senate with leading-zero normalization", async () => {
+  const vaCensus = {
+    result: {
+      addressMatches: [
+        {
+          matchedAddress: "1000 BANK ST, RICHMOND, VA, 23219",
+          geographies: {
+            States: [{ STUSAB: "VA" }],
+            "120th Congressional Districts": [{ CD120: "04", GEOID: "5104" }],
+            "2026 State Legislative Districts - Lower": [{ SLDLST: "078", GEOID: "51078" }],
+            "2026 State Legislative Districts - Upper": [{ SLDUST: "014", GEOID: "51014" }],
+          },
+        },
+      ],
+    },
+  };
+
+  const parsedCensus = parseCensusResponse(vaCensus);
+  assert.equal(parsedCensus.state, "VA");
+  assert.equal(parsedCensus.districtCode, "VA04");
+  assert.deepEqual(parsedCensus.stateDistricts, { lower: "78", upper: "14" });
+
+  const mockFetch = async (url) => {
+    if (url.includes("legislators-current.json")) {
+      return { ok: true, json: async () => FIXTURE_LEGISLATORS };
+    }
+    if (url.includes("legislators-district-offices.json")) {
+      return { ok: true, json: async () => FIXTURE_OFFICES };
+    }
+    if (url.includes("geocoding.geo.census.gov")) {
+      return { ok: true, json: async () => vaCensus };
+    }
+    if (url.includes("data.openstates.org/people/current/va.csv")) {
+      return { ok: true, text: async () => FIXTURE_VA_OPENSTATES_CSV };
+    }
+    throw new Error(`Unexpected URL ${url}`);
+  };
+
+  const result = await lookupCongress({
+    address: "1000 Bank St, Richmond, VA 23219",
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(result.representatives.length, 1);
+  assert.equal(result.representatives[0].name, "Jennifer L. McClellan");
+  assert.equal(result.senators.length, 2);
+  assert.deepEqual(result.stateDistricts, { lower: "78", upper: "14" });
+
+  assert.equal(result.stateRepresentatives.length, 1);
+  assert.deepEqual(result.stateRepresentatives[0], {
+    id: "ocd-person/va-78",
+    level: "state",
+    chamber: "state-house",
+    title: "State Rep.",
+    name: "Betsy Carr",
+    party: "Democratic",
+    state: "VA",
+    district: "78",
+    email: "delbcarr@house.virginia.gov",
+    phone: "804-698-1078",
+    office: "900 E. Main St., Richmond, VA 23219",
+    website: "https://house.vga.virginia.gov/members/H0212",
+    contactForm: "https://house.vga.virginia.gov/members/H0212",
+  });
+
+  assert.equal(result.stateSenators.length, 1);
+  assert.equal(result.stateSenators[0].name, "Lamont Bagby");
+  assert.equal(result.stateSenators[0].chamber, "state-senate");
+  assert.equal(result.stateSenators[0].title, "State Sen.");
+  assert.equal(result.stateSenators[0].email, "lbagby@senate.virginia.gov");
+  assert.equal(result.stateSenators[0].phone, "804-698-7514");
+  assert.equal(result.stateSenators[0].office, "1000 Bank St, Richmond, VA 23219");
+
+  const table = formatTable(result);
+  assert.match(table, /U\.S\. House of Representatives/);
+  assert.match(table, /U\.S\. Senate/);
+  assert.match(table, /State House of Representatives/);
+  assert.match(table, /Email:\s+delbcarr@house\.virginia\.gov/);
+  assert.match(table, /State Senate/);
+
+  // Alphanumeric state district exact match (e.g. MA / NH / VT)
+  const alphaMatched = matchStateLegislators({
+    state: "MA",
+    stateDistricts: { lower: "14th Suffolk", upper: "Norfolk and Suffolk" },
+    rows: [
+      {
+        id: "ocd-person/ma-1",
+        name: "Rob Consalvo",
+        current_party: "Democratic",
+        current_district: "14th Suffolk",
+        current_chamber: "lower",
+        email: "rob.consalvo@mahouse.gov",
+        links: "https://malegislature.gov/Legislators/Profile/R_C1",
+      },
+    ],
+  });
+  assert.equal(alphaMatched.stateRepresentatives.length, 1);
+  assert.equal(alphaMatched.stateRepresentatives[0].district, "14th Suffolk");
+});
+
+test("lookup-congress degrades gracefully when OpenStates fetch fails", async () => {
+  const vaCensus = {
+    result: {
+      addressMatches: [
+        {
+          matchedAddress: "1000 BANK ST, RICHMOND, VA, 23219",
+          geographies: {
+            States: [{ STUSAB: "VA" }],
+            "120th Congressional Districts": [{ CD120: "04", GEOID: "5104" }],
+            "2026 State Legislative Districts - Lower": [{ BASENAME: "78", SLDL: "078" }],
+            "2026 State Legislative Districts - Upper": [{ BASENAME: "14", SLDU: "014" }],
+          },
+        },
+      ],
+    },
+  };
+
+  const mockFetch = async (url) => {
+    if (url.includes("legislators-current.json")) {
+      return { ok: true, json: async () => FIXTURE_LEGISLATORS };
+    }
+    if (url.includes("legislators-district-offices.json")) {
+      return { ok: true, json: async () => FIXTURE_OFFICES };
+    }
+    if (url.includes("geocoding.geo.census.gov")) {
+      return { ok: true, json: async () => vaCensus };
+    }
+    if (url.includes("data.openstates.org")) {
+      return { ok: false, status: 503, text: async () => "Service Unavailable" };
+    }
+    throw new Error(`Unexpected URL ${url}`);
+  };
+
+  const result = await lookupCongress({
+    address: "1000 Bank St, Richmond, VA 23219",
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(result.representatives.length, 1);
+  assert.equal(result.senators.length, 2);
+  assert.deepEqual(result.stateRepresentatives, []);
+  assert.deepEqual(result.stateSenators, []);
+  assert.match(result.note, /State legislative lookup unavailable/);
+});
+
+test("lookup-congress supports --chamber house and --chamber state-house filtering", async () => {
+  const houseArgs = parseLookupArgs(["--zip", "23220", "--chamber", "house"]);
+  assert.equal(houseArgs.chamber, "house");
+
+  const stateHouseArgs = parseLookupArgs([
+    "--address=1000 Bank St, Richmond, VA 23219",
+    "--chamber=state-house",
+  ]);
+  assert.equal(stateHouseArgs.chamber, "state-house");
+
+  assert.throws(
+    () => parseLookupArgs(["--zip", "23220", "--chamber", "invalid"]),
+    /Invalid --chamber value/,
+  );
+
+  const vaCensus = {
+    result: {
+      addressMatches: [
+        {
+          matchedAddress: "1000 BANK ST, RICHMOND, VA, 23219",
+          geographies: {
+            States: [{ STUSAB: "VA" }],
+            "120th Congressional Districts": [{ CD120: "04", GEOID: "5104" }],
+            "2026 State Legislative Districts - Lower": [{ BASENAME: "78", SLDL: "078" }],
+            "2026 State Legislative Districts - Upper": [{ BASENAME: "14", SLDU: "014" }],
+          },
+        },
+      ],
+    },
+  };
+
+  const mockFetch = async (url) => {
+    if (url.includes("legislators-current.json")) {
+      return { ok: true, json: async () => FIXTURE_LEGISLATORS };
+    }
+    if (url.includes("legislators-district-offices.json")) {
+      return { ok: true, json: async () => FIXTURE_OFFICES };
+    }
+    if (url.includes("geocoding.geo.census.gov")) {
+      return { ok: true, json: async () => vaCensus };
+    }
+    if (url.includes("data.openstates.org/people/current/va.csv")) {
+      return { ok: true, text: async () => FIXTURE_VA_OPENSTATES_CSV };
+    }
+    if (url.includes("ziplook.house.gov")) {
+      return { ok: true, text: async () => `var districts=["VA04"];` };
+    }
+    throw new Error(`Unexpected URL ${url}`);
+  };
+
+  const houseOnly = await lookupCongress({
+    zip: "23220",
+    chamber: "house",
+    fetchImpl: mockFetch,
+  });
+  assert.equal(houseOnly.representatives.length, 1);
+  assert.equal(houseOnly.senators.length, 0);
+  assert.equal(houseOnly.stateRepresentatives.length, 0);
+  assert.equal(houseOnly.stateSenators.length, 0);
+  const houseTable = formatTable(houseOnly);
+  assert.match(houseTable, /U\.S\. House of Representatives/);
+  assert.doesNotMatch(houseTable, /U\.S\. Senate/);
+  assert.match(houseTable, /Pass --address/);
+
+  const stateHouseOnly = await lookupCongress({
+    address: "1000 Bank St, Richmond, VA 23219",
+    chamber: "state-house",
+    fetchImpl: mockFetch,
+  });
+  assert.equal(stateHouseOnly.representatives.length, 0);
+  assert.equal(stateHouseOnly.senators.length, 0);
+  assert.equal(stateHouseOnly.stateRepresentatives.length, 1);
+  assert.equal(stateHouseOnly.stateRepresentatives[0].name, "Betsy Carr");
+  assert.equal(stateHouseOnly.stateSenators.length, 0);
+  const stateHouseTable = formatTable(stateHouseOnly);
+  assert.match(stateHouseTable, /State House of Representatives/);
+  assert.doesNotMatch(stateHouseTable, /U\.S\. House of Representatives/);
+  assert.doesNotMatch(stateHouseTable, /State Senate/);
 });
 
 test("call-congress parses CLI arguments and enforces CALL_STATES invariants", () => {

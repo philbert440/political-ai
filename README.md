@@ -1,13 +1,13 @@
 # Contact Congress
 
-Two portable Agent Skills, copy-paste prompts, and Node.js scripts that let any AI help you contact your U.S. House Representative and Senators.
+Two open-source Agent Skills, copy-paste prompts, and Node.js scripts you run on your own AI system to contact your U.S. House Representative, U.S. Senators, State House Representative, and State Senator in your own words.
 
-Choose the skill that matches your AI setup:
+Pick the skill that matches what your AI can do:
 
-- `call-congress` for voice-capable AI agents and voice platforms that place the phone call, navigate phone menus, wait on hold, and deliver your message in your own words.
-- `write-congress` for text-only AI models that look up your members of Congress, draft your message in your own words, and deliver it through official webforms, Resistbot, or a copy-ready packet.
+- `call-congress` for voice-capable AI agents and voice platforms that place the phone call, navigate phone menus, wait silently on hold, and deliver your message in your own words (or bridge your phone in when a live staffer answers).
+- `write-congress` for text-only AI agents and chat models that look up your federal and state legislators, draft your message in your own words, and deliver it through official `.gov` webforms, direct state `.gov` email, Resistbot, or a copy-ready packet.
 
-Prefer a browser instead of a terminal or agent? Use the interactive web tool at [philtompkins.com/congress](https://philtompkins.com/congress).
+Prefer a browser instead of a terminal or agent? Use the interactive workbench at [philtompkins.com/political-ai](https://philtompkins.com/political-ai).
 
 ## Install the skills
 
@@ -50,11 +50,13 @@ No skill loader required. Copy one of these prompts into ChatGPT, Claude, Gemini
 
 Both scripts require Node.js 20 or newer. `lookup-congress.mjs` and the `vapi` provider in `call-congress.mjs` use zero external packages.
 
-Look up your Representative and Senators by ZIP code or full street address:
+Look up your U.S. House Representative and U.S. Senators by ZIP code, or pass `--address` to also resolve your State House Representative and State Senator (including direct `.gov` email addresses where published). Filter output with `--chamber` (`all`, `house`, `senate`, `state-house`, `state-senate`, `federal`, or `state`):
 
 ```bash
 node skills/call-congress/scripts/lookup-congress.mjs --zip 23220
-node skills/call-congress/scripts/lookup-congress.mjs --address "1600 Pennsylvania Ave NW, Washington, DC 20500"
+node skills/call-congress/scripts/lookup-congress.mjs --zip 23220 --chamber house
+node skills/call-congress/scripts/lookup-congress.mjs --address "1000 Bank St, Richmond, VA 23219"
+node skills/call-congress/scripts/lookup-congress.mjs --address "1000 Bank St, Richmond, VA 23219" --chamber state-house
 node skills/call-congress/scripts/lookup-congress.mjs --zip 22030 --json
 ```
 

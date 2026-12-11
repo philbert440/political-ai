@@ -1,11 +1,11 @@
 ---
 name: call-congress
-description: Place phone calls to a user's U.S. House Representative and Senators using voice AI or telephony tools. Trigger when the user wants an AI to look up their members of Congress, draft a spoken message in their own words, wait on hold, navigate phone menus, and deliver or warm-transfer a constituent call.
+description: Place phone calls to a user's U.S. House Representative, U.S. Senators, State House Representative, and State Senator using voice AI or telephony tools. Trigger when the user wants an AI to look up their federal or state legislators, draft a spoken message in their own words, wait on hold, navigate phone menus, and deliver or warm-transfer a constituent call.
 ---
 
 # Call Congress
 
-Help a constituent call their U.S. House Representative and two U.S. Senators using a voice-capable AI agent or telephony script.
+Help a constituent call their U.S. House Representative, two U.S. Senators, State House Representative, and State Senator using a voice-capable AI agent or telephony script.
 
 Always read [references/call-protocol.md](references/call-protocol.md) before placing a live call.
 
@@ -14,31 +14,39 @@ Always read [references/call-protocol.md](references/call-protocol.md) before pl
 Ask only for what the user has not already given:
 
 1. Full name.
-2. Street address, or city, state, and 5-digit ZIP code. A street address resolves ZIP codes that cross Congressional district lines.
+2. Street address, or city, state, and 5-digit ZIP code. A street address resolves ZIP codes that cross Congressional district lines and identifies State House of Representatives and State Senate districts.
 3. Bill number or topic.
 4. What they want to say, in their own words and tone.
 5. Delivery mode. Offer autonomous delivery (`deliver`) where the AI speaks the approved message, or warm transfer (`warm-transfer`) where the AI navigates menus, waits on hold, and connects the user's phone once a live staffer picks up. If the user chooses `warm-transfer`, collect their callback phone number.
-6. Which offices to call (House Representative, one Senator, or all three).
+6. Which offices to call (U.S. House Representative, U.S. Senators, State House Representative, State Senator, or all matching offices).
 
 ## Step 2. Look up exact offices
 
-Run `scripts/lookup-congress.mjs` when shell access is available:
+Run `scripts/lookup-congress.mjs` when shell access is available. Passing `--address` resolves the U.S. House of Representatives, U.S. Senate, State House of Representatives, and State Senate in one command:
 
 ```bash
 node scripts/lookup-congress.mjs --address "STREET, CITY, STATE ZIP" --json
 ```
 
-Or by ZIP code if the user did not share a street address:
+Filter to a single chamber or level with `--chamber` (`all`, `house`, `senate`, `state-house`, `state-senate`, `federal`, or `state`):
+
+```bash
+node scripts/lookup-congress.mjs --address "STREET, CITY, STATE ZIP" --chamber house --json
+node scripts/lookup-congress.mjs --address "STREET, CITY, STATE ZIP" --chamber state-house --json
+node scripts/lookup-congress.mjs --zip 23220 --chamber house --json
+```
+
+Or look up federal Congress by ZIP code if the user did not share a street address:
 
 ```bash
 node scripts/lookup-congress.mjs --zip 23220 --json
 ```
 
-If the result sets `multipleDistricts: true`, ask the user for their street address so you dial the right House Representative.
+If the result sets `multipleDistricts: true`, or if the user wants to reach their State House Representative or State Senator, ask for their street address.
 
-If shell access is unavailable, look up the user's Representative at `https://www.house.gov/representatives/find-your-representative` and their Senators at `https://www.senate.gov/senators/senators-contact.htm`. Use the U.S. Capitol Switchboard at `(202) 224-3121` if an office direct line is unreachable.
+If shell access is unavailable, look up the U.S. House Representative at `https://www.house.gov/representatives/find-your-representative`, U.S. Senators at `https://www.senate.gov/senators/senators-contact.htm`, and state legislators at `https://openstates.org/find_your_legislator/`. Use the U.S. Capitol Switchboard at `(202) 224-3121` if a federal office direct line is unreachable.
 
-Present the matching officials, their Washington D.C. phone numbers, and their nearest district or state office phone numbers.
+Present the matching officials, their Washington D.C. or state capitol phone numbers, and any local district office phone numbers.
 
 ## Step 3. Draft the spoken script and stop for approval
 
