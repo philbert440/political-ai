@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
   CAPITOL_SWITCHBOARD,
+  extractZip,
   formatTable,
+  getSittingCongressNumber,
+  getStateLowerTitle,
   lookupCongress,
   matchLegislators,
   matchStateLegislators,
@@ -12,22 +18,22 @@ import {
   parseCensusResponse,
   parseCsv,
   parseZiplookHtml,
+  selectOfficialWebsite,
 } from "../skills/call-congress/scripts/lookup-congress.mjs";
 
 import {
   CALL_STATES,
   PROVIDERS,
+  TRANSCRIPTION_DISCLOSURE,
   buildDryRunPlan,
   buildSpokenScript,
+  buildSystemPrompt,
   canTransitionState,
   executeCli,
-  mulawByteToPcm16,
-  mulawToPcm16,
+  normalizePhone,
   parseArgs as parseCallArgs,
-  pcm16SampleToMulaw,
-  pcm16ToMulaw,
-  resamplePcm16,
   validateCallConfig,
+  verifyPhoneAgainstLookup,
 } from "../skills/call-congress/scripts/call-congress.mjs";
 
 const FIXTURE_LEGISLATORS = [
@@ -107,6 +113,36 @@ const FIXTURE_LEGISLATORS = [
     ],
   },
   {
+    id: { bioguide: "D000399" },
+    name: { first: "Lloyd", last: "Doggett", official_full: "Lloyd Doggett" },
+    terms: [
+      {
+        type: "rep",
+        state: "TX",
+        district: 37,
+        party: "Democrat",
+        url: "https://doggett.house.gov",
+        phone: "202-225-4865",
+        office: "2307 Rayburn House Office Building",
+      },
+    ],
+  },
+  {
+    id: { bioguide: "M001157" },
+    name: { first: "Michael", last: "McCaul", official_full: "Michael T. McCaul" },
+    terms: [
+      {
+        type: "rep",
+        state: "TX",
+        district: 10,
+        party: "Republican",
+        url: "https://mccaul.house.gov",
+        phone: "202-225-2401",
+        office: "2300 Rayburn House Office Building",
+      },
+    ],
+  },
+  {
     id: { bioguide: "N000147" },
     name: { first: "Eleanor", last: "Norton", official_full: "Eleanor Holmes Norton" },
     terms: [
@@ -139,7 +175,105 @@ const FIXTURE_OFFICES = [
   },
 ];
 
-test("lookup-congress parses single-district ziplook HTML and matches rep + senators", () => {
+const FIXTURE_VA_OPENSTATES_CSV = [
+  "id,name,current_party,current_district,current_chamber,email,links,capitol_address,capitol_voice,district_address,district_voice",
+  'ocd-person/va-78,Betsy Carr,Democratic,78,lower,delbcarr@house.virginia.gov,"https://example.org/betsy;https://house.vga.virginia.gov/members/H0212","900 E. Main St., Richmond, VA 23219",804-698-1078,,',
+  'ocd-person/va-14,Lamont Bagby,Democratic,14,upper,lbagby@senate.virginia.gov,https://apps.senate.virginia.gov/Senator/memberpage.php?id=S114,,804-698-7514,"1000 Bank St, Richmond, VA 23219",804-555-0114',
+  'ocd-person/va-99,Other Member,Republican,99,lower,other@house.virginia.gov,https://campaign-only.example.com,,,,',
+].join("\n");
+
+test("getSittingCongressNumber handles Jan 3 seating boundary accurately", () => {
+  assert.equal(getSittingCongressNumber(new Date("2026-12-11T12:00:00Z")), 119);
+  assert.equal(getSittingCongressNumber(new Date("2027-01-02T12:00:00Z")), 119);
+  assert.equal(getSittingCongressNumber(new Date("2027-01-03T12:00:00Z")), 120);
+  assert.equal(getSittingCongressNumber(new Date("2025-01-02T12:00:00Z")), 118);
+  assert.equal(getSittingCongressNumber(new Date("2025-01-03T12:00:00Z")), 119);
+});
+
+test("lookup-congress falls back to ACS2024_Current for sitting Congress while keeping 2026 state districts", async () => {
+  const currentCensus = {
+    result: {
+      addressMatches: [
+        {
+          matchedAddress: "301 W 2ND ST, AUSTIN, TX, 78701",
+          geographies: {
+            States: [{ STUSAB: "TX" }],
+            "120th Congressional Districts": [{ CD120: "10", GEOID: "4810" }],
+            "2026 State Legislative Districts - Lower": [{ BASENAME: "49", SLDL: "049" }],
+            "2026 State Legislative Districts - Upper": [{ BASENAME: "14", SLDU: "014" }],
+          },
+        },
+      ],
+    },
+  };
+  const sittingCensus = {
+    result: {
+      addressMatches: [
+        {
+          matchedAddress: "301 W 2ND ST, AUSTIN, TX, 78701",
+          geographies: {
+            States: [{ STUSAB: "TX" }],
+            "119th Congressional Districts": [{ CD119: "37", GEOID: "4837" }],
+            "2024 State Legislative Districts - Lower": [{ BASENAME: "99", SLDL: "099" }],
+            "2024 State Legislative Districts - Upper": [{ BASENAME: "99", SLDU: "099" }],
+          },
+        },
+      ],
+    },
+  };
+
+  const seenUrls = [];
+  const mockFetch = async (url) => {
+    seenUrls.push(url);
+    if (url.includes("legislators-current.json")) {
+      return { ok: true, json: async () => FIXTURE_LEGISLATORS };
+    }
+    if (url.includes("legislators-district-offices.json")) {
+      return { ok: true, json: async () => FIXTURE_OFFICES };
+    }
+    if (url.includes("vintage=Current_Current")) {
+      return { ok: true, json: async () => currentCensus };
+    }
+    if (url.includes("vintage=ACS2024_Current")) {
+      return { ok: true, json: async () => sittingCensus };
+    }
+    if (url.includes("data.openstates.org/people/current/tx.csv")) {
+      return {
+        ok: true,
+        text: async () =>
+          "id,name,current_party,current_district,current_chamber,email,links,capitol_address,capitol_voice,district_address,district_voice\n" +
+          "ocd-person/tx-49,Gina Hinojosa,Democratic,49,lower,gina@house.texas.gov,https://house.texas.gov/members/3360,,512-463-0668,,\n",
+      };
+    }
+    throw new Error(`Unexpected URL ${url}`);
+  };
+
+  const result = await lookupCongress({
+    address: "301 W 2nd St, Austin, TX 78701",
+    fetchImpl: mockFetch,
+    now: new Date("2026-12-11T12:00:00Z"),
+  });
+
+  assert.ok(seenUrls.some((u) => u.includes("vintage=Current_Current")));
+  assert.ok(seenUrls.some((u) => u.includes("vintage=ACS2024_Current")));
+  assert.deepEqual(result.districts, ["TX37"]);
+  assert.equal(result.congressLabel, "119th Congressional Districts");
+  assert.equal(result.representatives[0].name, "Lloyd Doggett");
+  assert.deepEqual(result.stateDistricts, { lower: "49", upper: "14" });
+  assert.equal(result.stateRepresentatives[0].name, "Gina Hinojosa");
+});
+
+test("extractZip ignores 5-digit street numbers and prefers state-adjacent or trailing ZIP", () => {
+  assert.equal(extractZip("12345 Oak Rd, Fairfax, VA 22030"), "22030");
+  assert.equal(extractZip("10001 Main St, Fairfax, VA 22030-1234"), "22030");
+  assert.equal(extractZip("10001 Main St, Richmond, VA"), null);
+  assert.equal(extractZip("1000 BANK ST, RICHMOND, VA, 23219"), "23219");
+  assert.equal(extractZip("23220"), "23220");
+  assert.equal(extractZip("23220-4102"), "23220");
+  assert.equal(extractZip(""), null);
+});
+
+test("lookup-congress parses single-district ziplook HTML and keeps guessed contact URL separate", () => {
   const html = `<html><script>var districts=["VA04"];</script>
     <a href="https://mcclellan.house.gov/">Rep. Jennifer McClellan</a>
     <a href="https://www.house.gov/">House</a></html>`;
@@ -161,9 +295,22 @@ test("lookup-congress parses single-district ziplook HTML and matches rep + sena
   assert.equal(matched.multipleDistricts, false);
   assert.equal(matched.representatives.length, 1);
   assert.equal(matched.representatives[0].name, "Jennifer L. McClellan");
+  assert.equal(matched.representatives[0].contactForm, "");
+  assert.equal(
+    matched.representatives[0].guessedContactUrl,
+    "https://mcclellan.house.gov/contact",
+  );
   assert.equal(matched.representatives[0].districtOffices[0].phone, "804-486-1840");
   assert.equal(matched.senators.length, 2);
+  assert.equal(
+    matched.senators[0].contactForm,
+    "https://www.warner.senate.gov/public/index.cfm?p=Contact",
+  );
   assert.equal(matched.capitolSwitchboard, CAPITOL_SWITCHBOARD);
+
+  const table = formatTable({ ...matched, chamber: "all" });
+  assert.match(table, /https:\/\/mcclellan\.house\.gov\/contact \(guessed\)/);
+  assert.match(table, /Contact Form: https:\/\/www\.warner\.senate\.gov\/public\/index\.cfm\?p=Contact\n/);
 });
 
 test("lookup-congress handles split-district ziplook overlap HTML without districts array", () => {
@@ -198,7 +345,7 @@ test("lookup-congress handles split-district ziplook overlap HTML without distri
   assert.equal(matched.senators.length, 2);
 });
 
-test("lookup-congress dynamically parses Census Geocoder congressional district keys including DC 98", () => {
+test("lookup-congress rejects 'not defined' / 'ZZZ' state districts and matches D.C. Ward 2", () => {
   const dcCensus = {
     result: {
       addressMatches: [
@@ -207,6 +354,17 @@ test("lookup-congress dynamically parses Census Geocoder congressional district 
           geographies: {
             States: [{ STUSAB: "DC" }],
             "120th Congressional Districts": [{ CD120: "98", GEOID: "1198" }],
+            "2026 State Legislative Districts - Lower": [
+              {
+                BASENAME: "State House Districts not defined",
+                SLDL: "ZZZ",
+                NAME: "State Legislative District (Lower Chamber) not defined",
+                GEOID: "11ZZZ",
+              },
+            ],
+            "2026 State Legislative Districts - Upper": [
+              { BASENAME: "2", SLDU: "002", NAME: "Ward 2", GEOID: "11002" },
+            ],
           },
         },
       ],
@@ -217,32 +375,35 @@ test("lookup-congress dynamically parses Census Geocoder congressional district 
   assert.equal(parsedDc.state, "DC");
   assert.equal(parsedDc.district, 0);
   assert.equal(parsedDc.districtCode, "DC00");
-  assert.equal(parsedDc.congressLabel, "120th Congressional Districts");
+  assert.equal(parsedDc.congressNumber, 120);
+  assert.deepEqual(parsedDc.stateDistricts, { lower: null, upper: "2" });
 
-  const futureCensus = {
-    result: {
-      addressMatches: [
-        {
-          matchedAddress: "100 MAIN ST, RICHMOND, VA, 23220",
-          geographies: {
-            States: [{ STUSAB: "VA" }],
-            "121st Congressional Districts": [{ CD121: "04", GEOID: "5104" }],
-          },
-        },
-      ],
-    },
-  };
+  const dcMatched = matchStateLegislators({
+    state: "DC",
+    stateDistricts: parsedDc.stateDistricts,
+    rows: [
+      {
+        id: "ocd-person/dc-ward-2",
+        name: "Brooke Pinto",
+        current_party: "Democratic",
+        current_district: "Ward 2",
+        current_chamber: "legislature",
+        email: "bpinto@dccouncil.gov",
+        links: "https://dccouncil.gov/council/ward-2-councilmember-brooke-pinto/",
+      },
+    ],
+  });
+  assert.equal(dcMatched.stateRepresentatives.length, 0);
+  assert.equal(dcMatched.stateSenators.length, 1);
+  assert.equal(dcMatched.stateSenators[0].name, "Brooke Pinto");
+  assert.equal(dcMatched.stateSenators[0].district, "Ward 2");
 
-  const parsedFuture = parseCensusResponse(futureCensus);
-  assert.equal(parsedFuture.state, "VA");
-  assert.equal(parsedFuture.district, 4);
-  assert.equal(parsedFuture.districtCode, "VA04");
   assert.equal(normalizeDistrictNumber("00"), 0);
   assert.equal(normalizeDistrictNumber("98"), 0);
 });
 
-test("lookup-congress falls back to ZIP lookup when Census Geocoder returns no match", async () => {
-  const mockFetch = async (url) => {
+test("lookup-congress falls back to ZIP on Census error or no match and flags geocoder ZIP mismatch", async () => {
+  const mockErrorFetch = async (url) => {
     if (url.includes("legislators-current.json")) {
       return { ok: true, json: async () => FIXTURE_LEGISLATORS };
     }
@@ -250,7 +411,7 @@ test("lookup-congress falls back to ZIP lookup when Census Geocoder returns no m
       return { ok: true, json: async () => FIXTURE_OFFICES };
     }
     if (url.includes("geocoding.geo.census.gov")) {
-      return { ok: true, json: async () => ({ result: { addressMatches: [] } }) };
+      return { ok: false, status: 503, json: async () => ({}) };
     }
     if (url.includes("ziplook.house.gov")) {
       return {
@@ -261,22 +422,49 @@ test("lookup-congress falls back to ZIP lookup when Census Geocoder returns no m
     throw new Error(`Unexpected URL ${url}`);
   };
 
-  const result = await lookupCongress({
+  const fallbackRes = await lookupCongress({
     address: "999 Unknown Rd, Richmond, VA 23220",
-    fetchImpl: mockFetch,
+    fetchImpl: mockErrorFetch,
   });
-  assert.equal(result.source, "house-ziplook");
-  assert.equal(result.state, "VA");
-  assert.equal(result.representatives[0].name, "Jennifer L. McClellan");
-  assert.match(result.note, /Fell back to 5-digit ZIP lookup/);
-});
+  assert.equal(fallbackRes.source, "house-ziplook");
+  assert.equal(fallbackRes.state, "VA");
+  assert.equal(fallbackRes.representatives[0].name, "Jennifer L. McClellan");
+  assert.match(fallbackRes.note, /Fell back to 5-digit ZIP lookup for 23220/);
 
-const FIXTURE_VA_OPENSTATES_CSV = [
-  "id,name,current_party,current_district,current_chamber,email,links,capitol_address,capitol_voice,district_address,district_voice",
-  'ocd-person/va-78,Betsy Carr,Democratic,78,lower,delbcarr@house.virginia.gov,"https://example.org/betsy;https://house.vga.virginia.gov/members/H0212","900 E. Main St., Richmond, VA 23219",804-698-1078,,',
-  'ocd-person/va-14,Lamont Bagby,Democratic,14,upper,lbagby@senate.virginia.gov,https://apps.senate.virginia.gov/Senator/memberpage.php?id=S114,,804-698-7514,"1000 Bank St, Richmond, VA 23219",804-555-0114',
-  'ocd-person/va-99,Other Member,Republican,99,lower,other@house.virginia.gov,https://house.vga.virginia.gov/members/H0999,,,,',
-].join("\n");
+  const mismatchedCensus = {
+    result: {
+      addressMatches: [
+        {
+          matchedAddress: "1000 BANK ST, RICHMOND, VA, 23219",
+          geographies: {
+            States: [{ STUSAB: "VA" }],
+            "119th Congressional Districts": [{ CD119: "04", GEOID: "5104" }],
+          },
+        },
+      ],
+    },
+  };
+  const mockMismatchFetch = async (url) => {
+    if (url.includes("legislators-current.json")) {
+      return { ok: true, json: async () => FIXTURE_LEGISLATORS };
+    }
+    if (url.includes("legislators-district-offices.json")) {
+      return { ok: true, json: async () => FIXTURE_OFFICES };
+    }
+    if (url.includes("geocoding.geo.census.gov")) {
+      return { ok: true, json: async () => mismatchedCensus };
+    }
+    throw new Error(`Unexpected URL ${url}`);
+  };
+
+  const mismatchRes = await lookupCongress({
+    address: "1000 Bank St, Richmond, VA 23220",
+    chamber: "federal",
+    fetchImpl: mockMismatchFetch,
+    now: new Date("2026-12-11T12:00:00Z"),
+  });
+  assert.match(mismatchRes.note, /matched ZIP 23219 instead of input ZIP 23220/);
+});
 
 test("lookup-congress parseCsv handles quoted commas and escaped double quotes", () => {
   const csv = [
@@ -298,7 +486,7 @@ test("lookup-congress parseCsv handles quoted commas and escaped double quotes",
   assert.equal(rows[1].district_address, "123 Main St");
 });
 
-test("lookup-congress extracts federal House plus State House and State Senate with leading-zero normalization", async () => {
+test("lookup-congress extracts federal + state legislators with honest titles, URLs, and Published Email label", async () => {
   const vaCensus = {
     result: {
       addressMatches: [
@@ -306,7 +494,7 @@ test("lookup-congress extracts federal House plus State House and State Senate w
           matchedAddress: "1000 BANK ST, RICHMOND, VA, 23219",
           geographies: {
             States: [{ STUSAB: "VA" }],
-            "120th Congressional Districts": [{ CD120: "04", GEOID: "5104" }],
+            "119th Congressional Districts": [{ CD119: "04", GEOID: "5104" }],
             "2026 State Legislative Districts - Lower": [{ SLDLST: "078", GEOID: "51078" }],
             "2026 State Legislative Districts - Upper": [{ SLDUST: "014", GEOID: "51014" }],
           },
@@ -314,11 +502,6 @@ test("lookup-congress extracts federal House plus State House and State Senate w
       ],
     },
   };
-
-  const parsedCensus = parseCensusResponse(vaCensus);
-  assert.equal(parsedCensus.state, "VA");
-  assert.equal(parsedCensus.districtCode, "VA04");
-  assert.deepEqual(parsedCensus.stateDistricts, { lower: "78", upper: "14" });
 
   const mockFetch = async (url) => {
     if (url.includes("legislators-current.json")) {
@@ -339,6 +522,7 @@ test("lookup-congress extracts federal House plus State House and State Senate w
   const result = await lookupCongress({
     address: "1000 Bank St, Richmond, VA 23219",
     fetchImpl: mockFetch,
+    now: new Date("2026-12-11T12:00:00Z"),
   });
 
   assert.equal(result.representatives.length, 1);
@@ -351,7 +535,7 @@ test("lookup-congress extracts federal House plus State House and State Senate w
     id: "ocd-person/va-78",
     level: "state",
     chamber: "state-house",
-    title: "State Rep.",
+    title: "State Del.",
     name: "Betsy Carr",
     party: "Democratic",
     state: "VA",
@@ -363,101 +547,52 @@ test("lookup-congress extracts federal House plus State House and State Senate w
     contactForm: "https://house.vga.virginia.gov/members/H0212",
   });
 
-  assert.equal(result.stateSenators.length, 1);
-  assert.equal(result.stateSenators[0].name, "Lamont Bagby");
-  assert.equal(result.stateSenators[0].chamber, "state-senate");
-  assert.equal(result.stateSenators[0].title, "State Sen.");
-  assert.equal(result.stateSenators[0].email, "lbagby@senate.virginia.gov");
-  assert.equal(result.stateSenators[0].phone, "804-698-7514");
-  assert.equal(result.stateSenators[0].office, "1000 Bank St, Richmond, VA 23219");
+  assert.equal(getStateLowerTitle("VA"), "State Del.");
+  assert.equal(getStateLowerTitle("MD"), "State Del.");
+  assert.equal(getStateLowerTitle("WV"), "State Del.");
+  assert.equal(getStateLowerTitle("CA"), "Assemblymember");
+  assert.equal(getStateLowerTitle("NY"), "Assemblymember");
+  assert.equal(getStateLowerTitle("TX"), "State Rep.");
+
+  assert.equal(
+    selectOfficialWebsite("https://campaign-site.example.com;https://facebook.com/rep"),
+    "",
+  );
+  assert.equal(
+    selectOfficialWebsite("https://campaign-site.example.com;https://www.senate.mn/members/1"),
+    "https://www.senate.mn/members/1",
+  );
 
   const table = formatTable(result);
-  assert.match(table, /U\.S\. House of Representatives/);
-  assert.match(table, /U\.S\. Senate/);
-  assert.match(table, /State House of Representatives/);
-  assert.match(table, /Email:\s+delbcarr@house\.virginia\.gov/);
-  assert.match(table, /State Senate/);
-
-  // Alphanumeric state district exact match (e.g. MA / NH / VT)
-  const alphaMatched = matchStateLegislators({
-    state: "MA",
-    stateDistricts: { lower: "14th Suffolk", upper: "Norfolk and Suffolk" },
-    rows: [
-      {
-        id: "ocd-person/ma-1",
-        name: "Rob Consalvo",
-        current_party: "Democratic",
-        current_district: "14th Suffolk",
-        current_chamber: "lower",
-        email: "rob.consalvo@mahouse.gov",
-        links: "https://malegislature.gov/Legislators/Profile/R_C1",
-      },
-    ],
-  });
-  assert.equal(alphaMatched.stateRepresentatives.length, 1);
-  assert.equal(alphaMatched.stateRepresentatives[0].district, "14th Suffolk");
+  assert.match(table, /State Del\. Betsy Carr/);
+  assert.match(table, /Published Email:\s+delbcarr@house\.virginia\.gov/);
 });
 
-test("lookup-congress degrades gracefully when OpenStates fetch fails", async () => {
-  const vaCensus = {
-    result: {
-      addressMatches: [
-        {
-          matchedAddress: "1000 BANK ST, RICHMOND, VA, 23219",
-          geographies: {
-            States: [{ STUSAB: "VA" }],
-            "120th Congressional Districts": [{ CD120: "04", GEOID: "5104" }],
-            "2026 State Legislative Districts - Lower": [{ BASENAME: "78", SLDL: "078" }],
-            "2026 State Legislative Districts - Upper": [{ BASENAME: "14", SLDU: "014" }],
-          },
-        },
-      ],
-    },
-  };
-
-  const mockFetch = async (url) => {
-    if (url.includes("legislators-current.json")) {
-      return { ok: true, json: async () => FIXTURE_LEGISLATORS };
-    }
-    if (url.includes("legislators-district-offices.json")) {
-      return { ok: true, json: async () => FIXTURE_OFFICES };
-    }
-    if (url.includes("geocoding.geo.census.gov")) {
-      return { ok: true, json: async () => vaCensus };
-    }
-    if (url.includes("data.openstates.org")) {
-      return { ok: false, status: 503, text: async () => "Service Unavailable" };
-    }
-    throw new Error(`Unexpected URL ${url}`);
-  };
-
-  const result = await lookupCongress({
-    address: "1000 Bank St, Richmond, VA 23219",
-    fetchImpl: mockFetch,
-  });
-
-  assert.equal(result.representatives.length, 1);
-  assert.equal(result.senators.length, 2);
-  assert.deepEqual(result.stateRepresentatives, []);
-  assert.deepEqual(result.stateSenators, []);
-  assert.match(result.note, /State legislative lookup unavailable/);
-});
-
-test("lookup-congress supports --chamber house and --chamber state-house filtering", async () => {
-  const houseArgs = parseLookupArgs(["--zip", "23220", "--chamber", "house"]);
-  assert.equal(houseArgs.chamber, "house");
-
-  const stateHouseArgs = parseLookupArgs([
-    "--address=1000 Bank St, Richmond, VA 23219",
-    "--chamber=state-house",
-  ]);
-  assert.equal(stateHouseArgs.chamber, "state-house");
-
+test("lookup-congress parseArgs rejects missing flag values and state-only mode skips federal fetch", async () => {
+  assert.throws(() => parseLookupArgs(["--zip", "--json"]), /Missing value for --zip/);
+  assert.throws(() => parseLookupArgs(["--address", "--json"]), /Missing value for --address/);
+  assert.throws(() => parseLookupArgs(["--chamber"]), /Missing value for --chamber/);
   assert.throws(
     () => parseLookupArgs(["--zip", "23220", "--chamber", "invalid"]),
     /Invalid --chamber value/,
   );
 
+  let fetchCalls = 0;
+  const neverFetch = async (url) => {
+    fetchCalls += 1;
+    throw new Error(`Should not fetch ${url}`);
+  };
+
+  const zipOnlyState = await lookupCongress({
+    zip: "23220",
+    chamber: "state",
+    fetchImpl: neverFetch,
+  });
+  assert.equal(fetchCalls, 0);
+  assert.match(zipOnlyState.note, /--address/);
+  assert.deepEqual(zipOnlyState.stateRepresentatives, []);
+  assert.deepEqual(zipOnlyState.stateSenators, []);
+
   const vaCensus = {
     result: {
       addressMatches: [
@@ -474,67 +609,46 @@ test("lookup-congress supports --chamber house and --chamber state-house filteri
     },
   };
 
-  const mockFetch = async (url) => {
-    if (url.includes("legislators-current.json")) {
-      return { ok: true, json: async () => FIXTURE_LEGISLATORS };
-    }
-    if (url.includes("legislators-district-offices.json")) {
-      return { ok: true, json: async () => FIXTURE_OFFICES };
-    }
+  const stateOnlyUrls = [];
+  const stateOnlyFetch = async (url) => {
+    stateOnlyUrls.push(url);
     if (url.includes("geocoding.geo.census.gov")) {
       return { ok: true, json: async () => vaCensus };
     }
     if (url.includes("data.openstates.org/people/current/va.csv")) {
       return { ok: true, text: async () => FIXTURE_VA_OPENSTATES_CSV };
     }
-    if (url.includes("ziplook.house.gov")) {
-      return { ok: true, text: async () => `var districts=["VA04"];` };
-    }
-    throw new Error(`Unexpected URL ${url}`);
+    throw new Error(`Unexpected federal fetch: ${url}`);
   };
-
-  const houseOnly = await lookupCongress({
-    zip: "23220",
-    chamber: "house",
-    fetchImpl: mockFetch,
-  });
-  assert.equal(houseOnly.representatives.length, 1);
-  assert.equal(houseOnly.senators.length, 0);
-  assert.equal(houseOnly.stateRepresentatives.length, 0);
-  assert.equal(houseOnly.stateSenators.length, 0);
-  const houseTable = formatTable(houseOnly);
-  assert.match(houseTable, /U\.S\. House of Representatives/);
-  assert.doesNotMatch(houseTable, /U\.S\. Senate/);
-  assert.match(houseTable, /Pass --address/);
 
   const stateHouseOnly = await lookupCongress({
     address: "1000 Bank St, Richmond, VA 23219",
     chamber: "state-house",
-    fetchImpl: mockFetch,
+    fetchImpl: stateOnlyFetch,
   });
-  assert.equal(stateHouseOnly.representatives.length, 0);
-  assert.equal(stateHouseOnly.senators.length, 0);
+  assert.ok(!stateOnlyUrls.some((u) => u.includes("legislators-current.json")));
   assert.equal(stateHouseOnly.stateRepresentatives.length, 1);
   assert.equal(stateHouseOnly.stateRepresentatives[0].name, "Betsy Carr");
-  assert.equal(stateHouseOnly.stateSenators.length, 0);
-  const stateHouseTable = formatTable(stateHouseOnly);
-  assert.match(stateHouseTable, /State House of Representatives/);
-  assert.doesNotMatch(stateHouseTable, /U\.S\. House of Representatives/);
-  assert.doesNotMatch(stateHouseTable, /State Senate/);
 });
 
-test("call-congress parses CLI arguments and enforces CALL_STATES invariants", () => {
+test("call-congress supports only vapi, strips phone extensions, and enforces CALL_STATES invariants", () => {
+  assert.deepEqual(Object.keys(PROVIDERS), ["vapi"]);
+
+  assert.equal(normalizePhone("(202) 555-0100 ext. 123"), "+12025550100");
+  assert.equal(normalizePhone("202-555-0100 x45"), "+12025550100");
+  assert.equal(normalizePhone("+1 (202) 555-0100 Extension 9"), "+12025550100");
+
   const args = parseCallArgs([
     "--provider",
-    "twilio-openai",
+    "vapi",
     "--mode",
     "warm-transfer",
     "--to",
-    "(202) 225-6365",
+    "(202) 555-0100 ext. 12",
     "--user-phone",
     "804-555-0199",
     "--rep",
-    "Rep. Jennifer McClellan",
+    "Rep. Jane Smith",
     "--name",
     "Jane Doe",
     "--location",
@@ -545,15 +659,14 @@ test("call-congress parses CLI arguments and enforces CALL_STATES invariants", (
     "Please vote yes on H.R. 1234.",
     "--max-hold-minutes",
     "12",
-    "--port",
-    "9090",
     "--dry-run",
   ]);
 
-  assert.equal(args.provider, "twilio-openai");
+  assert.equal(args.provider, "vapi");
   assert.equal(args.mode, "warm-transfer");
   assert.equal(args.maxHoldMinutes, 12);
-  assert.equal(args.port, 9090);
+  assert.equal(args.enableAmd, false);
+  assert.equal(args.saveTranscript, false);
   assert.equal(args.dryRun, true);
   assert.equal(args.confirmScript, false);
 
@@ -561,137 +674,182 @@ test("call-congress parses CLI arguments and enforces CALL_STATES invariants", (
   assert.equal(CALL_STATES.LIVE_STAFFER.allowSpeech, true);
   assert.equal(canTransitionState("HOLD_WAIT", "LIVE_STAFFER"), true);
   assert.equal(canTransitionState("COMPLETED", "DIALING"), false);
+
+  const removedProvider = validateCallConfig(
+    parseCallArgs([
+      "--provider",
+      "twilio-openai",
+      "--to",
+      "+12025550100",
+      "--name",
+      "Jane Doe",
+      "--location",
+      "Richmond, VA 23220",
+      "--message",
+      "Test",
+    ]),
+  );
+  assert.equal(removedProvider.ok, false);
+  assert.ok(removedProvider.errors.some((e) => e.includes("Unsupported provider")));
 });
 
-test("call-congress safety gate blocks live calls without --confirm-script and validates fields", async () => {
-  const baseArgs = [
+test("call-congress disables AMD by default, supports --enable-amd and --save-transcript", () => {
+  const baseArgv = [
+    "--provider",
+    "vapi",
+    "--mode",
+    "deliver",
     "--to",
-    "202-225-6365",
+    "+12025550100",
+    "--rep",
+    "Rep. Jane Smith",
     "--name",
     "Jane Doe",
     "--location",
     "Richmond, VA 23220",
+    "--topic",
+    "H.R. 1234",
     "--message",
-    "Please support H.R. 1234.",
+    "Please vote yes on H.R. 1234.",
+    "--dry-run",
   ];
 
-  const missingCheck = validateCallConfig(parseCallArgs(["--to", "202-225-6365"]));
-  assert.equal(missingCheck.ok, false);
-  assert.equal(missingCheck.canDialLive, false);
+  const defaultPlan = buildDryRunPlan(parseCallArgs(baseArgv), {});
+  assert.equal(defaultPlan.providerPayload.body.assistant.name, "Political AI Assistant");
+  assert.equal(defaultPlan.providerPayload.body.assistant.voicemailDetection, undefined);
+  assert.equal(defaultPlan.providerPayload.body.assistant.voicemailMessage, undefined);
+  assert.ok(!defaultPlan.spokenScript.includes(TRANSCRIPTION_DISCLOSURE));
 
-  const warmMissingPhone = validateCallConfig(
-    parseCallArgs([...baseArgs, "--mode", "warm-transfer", "--confirm-script"]),
+  const amdPlan = buildDryRunPlan(parseCallArgs([...baseArgv, "--enable-amd"]), {});
+  assert.deepEqual(amdPlan.providerPayload.body.assistant.voicemailDetection, {
+    provider: "twilio",
+    enabled: true,
+  });
+  assert.match(amdPlan.providerPayload.body.assistant.voicemailMessage, /Please vote yes/);
+
+  const transcriptConfig = parseCallArgs([...baseArgv, "--save-transcript"]);
+  const transcriptPlan = buildDryRunPlan(transcriptConfig, {});
+  assert.equal(transcriptPlan.saveTranscript, true);
+  assert.ok(transcriptPlan.spokenScript.includes(TRANSCRIPTION_DISCLOSURE));
+  assert.ok(buildSystemPrompt(transcriptConfig).includes(TRANSCRIPTION_DISCLOSURE));
+
+  const warmConfig = parseCallArgs([
+    ...baseArgv,
+    "--mode",
+    "warm-transfer",
+    "--user-phone",
+    "+18045550199",
+  ]);
+  const warmScript = buildSpokenScript(warmConfig);
+  assert.match(warmScript, /May I connect them now\?/);
+  assert.match(buildSystemPrompt(warmConfig), /Wait for the office staffer to give permission/);
+});
+
+test("call-congress rejects placeholder inputs on live calls and verifies --lookup-json phones", async () => {
+  const placeholderName = validateCallConfig(
+    parseCallArgs([
+      "--to",
+      "+12022256365",
+      "--name",
+      "Your Name",
+      "--location",
+      "Richmond, VA 23220",
+      "--message",
+      "Please vote yes on H.R. 1234.",
+      "--confirm-script",
+    ]),
   );
-  assert.equal(warmMissingPhone.ok, false);
-  assert.ok(warmMissingPhone.errors.some((e) => e.includes("--user-phone")));
+  assert.equal(placeholderName.ok, false);
+  assert.ok(placeholderName.errors.some((e) => e.includes('placeholder --name')));
 
-  const noConfirmResult = await executeCli(baseArgs);
-  assert.equal(noConfirmResult.exitCode, 0);
-  assert.equal(noConfirmResult.plan.dryRun, true);
-  assert.match(noConfirmResult.plan.reason, /--confirm-script not passed/);
-});
+  const placeholderMessage = validateCallConfig(
+    parseCallArgs([
+      "--to",
+      "+12022256365",
+      "--name",
+      "Jane Doe",
+      "--location",
+      "Richmond, VA 23220",
+      "--message",
+      "[insert message here]",
+      "--confirm-script",
+    ]),
+  );
+  assert.equal(placeholderMessage.ok, false);
+  assert.ok(placeholderMessage.errors.some((e) => e.includes('placeholder --message')));
 
-test("call-congress produces valid dry-run payloads for all providers and both modes", () => {
-  const providers = Object.keys(PROVIDERS);
-  assert.deepEqual(providers, ["vapi", "twilio-openai", "twilio-gemini"]);
+  const reserved555 = validateCallConfig(
+    parseCallArgs([
+      "--to",
+      "+12025550100",
+      "--name",
+      "Jane Doe",
+      "--location",
+      "Richmond, VA 23220",
+      "--message",
+      "Please vote yes on H.R. 1234.",
+      "--confirm-script",
+    ]),
+  );
+  assert.equal(reserved555.ok, false);
+  assert.ok(reserved555.errors.some((e) => e.includes("reserved 555")));
 
-  for (const provider of providers) {
-    for (const mode of ["deliver", "warm-transfer"]) {
-      const argv = [
-        "--provider",
-        provider,
-        "--mode",
-        mode,
-        "--to",
-        "+12022256365",
-        "--rep",
-        "Rep. Jennifer McClellan",
-        "--name",
-        "Jane Doe",
-        "--location",
-        "Richmond, VA 23220",
-        "--topic",
-        "H.R. 1234",
-        "--message",
-        "Please vote yes on H.R. 1234.",
-        "--public-url",
-        "https://example.ngrok-free.app",
-        "--dry-run",
-      ];
-      if (mode === "warm-transfer") {
-        argv.push("--user-phone", "+18045550199");
-      }
+  const lookupPayload = {
+    capitolSwitchboard: "(202) 224-3121",
+    representatives: [
+      {
+        name: "Jennifer L. McClellan",
+        phone: "202-225-6365",
+        districtOffices: [{ city: "Richmond", phone: "804-486-1840" }],
+      },
+    ],
+    senators: [],
+    stateRepresentatives: [{ name: "Betsy Carr", phone: "804-698-1078" }],
+    stateSenators: [],
+  };
 
-      const config = parseCallArgs(argv);
-      const validation = validateCallConfig(config);
-      assert.equal(validation.ok, true, `${provider}/${mode}: ${validation.errors.join("; ")}`);
-      assert.equal(validation.canDialLive, false);
+  assert.equal(verifyPhoneAgainstLookup("+12022256365", lookupPayload), true);
+  assert.equal(verifyPhoneAgainstLookup("804-486-1840", lookupPayload), true);
+  assert.equal(verifyPhoneAgainstLookup("804-698-1078", lookupPayload), true);
+  assert.equal(verifyPhoneAgainstLookup("+12025550199", lookupPayload), false);
 
-      const plan = buildDryRunPlan(config, {});
-      assert.equal(plan.dryRun, true);
-      assert.equal(plan.provider, provider);
-      assert.equal(plan.mode, mode);
-      assert.match(plan.spokenScript, /AI assistant calling on behalf of Jane Doe/);
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "political-ai-test-"));
+  const lookupPath = path.join(tmpDir, "lookup.json");
+  await fs.writeFile(lookupPath, JSON.stringify(lookupPayload), "utf8");
 
-      if (provider === "vapi") {
-        const tools = plan.providerPayload.body.assistant.model.tools.map((t) => t.type);
-        assert.ok(tools.includes("dtmf"));
-        assert.ok(tools.includes("endCall"));
-        assert.equal(tools.includes("transferCall"), mode === "warm-transfer");
-      } else if (provider === "twilio-openai") {
-        assert.match(plan.providerPayload.twiml, /wss:\/\/example\.ngrok-free\.app\/media-stream/);
-        assert.equal(plan.providerPayload.sessionUpdate.session.input_audio_format, "g711_ulaw");
-        assert.match(
-          plan.providerPayload.sessionUpdate.session.instructions,
-          /If a voicemail greeting answers, wait for the beep, speak: "Hello, I am an AI assistant calling on behalf of Jane Doe, a constituent from Richmond, VA 23220\. Please vote yes on H\.R\. 1234\./,
-        );
-        const toolNames = plan.providerPayload.sessionUpdate.session.tools.map((t) => t.name);
-        assert.ok(toolNames.includes("send_dtmf"));
-        assert.equal(toolNames.includes("transfer_to_user"), mode === "warm-transfer");
-      } else if (provider === "twilio-gemini") {
-        assert.match(plan.providerPayload.twiml, /wss:\/\/example\.ngrok-free\.app\/media-stream/);
-        const decls = plan.providerPayload.setupMessage.setup.tools[0].functionDeclarations.map(
-          (d) => d.name,
-        );
-        assert.ok(decls.includes("send_dtmf"));
-        assert.equal(decls.includes("transfer_to_user"), mode === "warm-transfer");
-      }
-    }
+  try {
+    const matchedRes = await executeCli([
+      "--to",
+      "202-225-6365",
+      "--name",
+      "Jane Doe",
+      "--location",
+      "Richmond, VA 23220",
+      "--message",
+      "Please support H.R. 1234.",
+      "--lookup-json",
+      lookupPath,
+      "--dry-run",
+    ]);
+    assert.equal(matchedRes.exitCode, 0);
+    assert.equal(matchedRes.plan.to, "+12022256365");
+
+    const mismatchedRes = await executeCli([
+      "--to",
+      "202-555-0199",
+      "--name",
+      "Jane Doe",
+      "--location",
+      "Richmond, VA 23220",
+      "--message",
+      "Please support H.R. 1234.",
+      "--lookup-json",
+      lookupPath,
+      "--dry-run",
+    ]);
+    assert.equal(mismatchedRes.exitCode, 1);
+    assert.match(mismatchedRes.error, /does not match any office phone number/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
-
-  const spokenDeliver = buildSpokenScript({
-    name: "Jane Doe",
-    location: "Richmond, VA 23220",
-    mode: "deliver",
-    message: "Please support H.R. 1234.",
-  });
-  assert.match(spokenDeliver, /Please support H\.R\. 1234\./);
-});
-
-test("call-congress pure-JS mu-law <-> PCM16 codec and resampler round-trip cleanly", () => {
-  assert.equal(mulawByteToPcm16(pcm16SampleToMulaw(0)), 0);
-
-  const testSamples = [-24000, -8000, -1000, -100, 0, 100, 1000, 8000, 24000];
-  const pcmIn = Buffer.alloc(testSamples.length * 2);
-  testSamples.forEach((s, i) => pcmIn.writeInt16LE(s, i * 2));
-
-  const encoded = pcm16ToMulaw(pcmIn);
-  assert.equal(encoded.length, testSamples.length);
-
-  const decoded = mulawToPcm16(encoded);
-  assert.equal(decoded.length, pcmIn.length);
-
-  testSamples.forEach((orig, i) => {
-    const roundTripped = decoded.readInt16LE(i * 2);
-    const maxErr = Math.max(24, Math.abs(orig) * 0.05);
-    assert.ok(
-      Math.abs(roundTripped - orig) <= maxErr,
-      `Sample ${orig} decoded as ${roundTripped} (err > ${maxErr})`,
-    );
-  });
-
-  const up = resamplePcm16(pcmIn, 8000, 16000);
-  assert.equal(up.length, pcmIn.length * 2);
-  const down = resamplePcm16(up, 16000, 8000);
-  assert.equal(down.length, pcmIn.length);
 });

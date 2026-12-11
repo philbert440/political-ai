@@ -14,6 +14,7 @@ export const DISTRICT_OFFICES_URL =
   "https://unitedstates.github.io/congress-legislators/legislators-district-offices.json";
 export const OPENSTATES_CSV_BASE_URL =
   "https://data.openstates.org/people/current";
+export const DEFAULT_FETCH_TIMEOUT_MS = 12000;
 export const OPENSTATES_TIMEOUT_MS = 5000;
 
 export const VALID_CHAMBERS = Object.freeze([
@@ -37,6 +38,19 @@ const NON_MEMBER_HOUSE_HOSTS = new Set([
   "house.gov",
 ]);
 
+const DELEGATE_LOWER_STATES = new Set(["VA", "MD", "WV"]);
+const ASSEMBLY_LOWER_STATES = new Set(["CA", "NY", "NV", "NJ", "WI"]);
+
+const OFFICIAL_STATE_LEG_HOSTS = new Set([
+  "senate.mn",
+  "palegis.us",
+  "kslegislature.org",
+  "mainelegislature.org",
+  "ncleg.net",
+  "schouse.gov",
+  "scstatehouse.gov",
+]);
+
 const HELP_TEXT = `Usage: lookup-congress.mjs [--zip <5-digit>] [--address "<street, city, state zip>"] [--chamber <filter>] [--json] [--help]
 
 Look up your U.S. House Representative, U.S. Senators, State House
@@ -58,6 +72,23 @@ Examples:
   node lookup-congress.mjs --address "1000 Bank St, Richmond, VA 23219" --chamber state-house --json
 `;
 
+export function getSittingCongressNumber(now = new Date()) {
+  const date = now instanceof Date ? now : new Date(now);
+  const year = date.getUTCFullYear();
+  const month = date.getUTCMonth();
+  const day = date.getUTCDate();
+  const effectiveYear = month === 0 && day < 3 ? year - 1 : year;
+  return 119 + Math.floor((effectiveYear - 2025) / 2);
+}
+
+function readRequiredFlagValue(argv, index, flagName) {
+  const next = argv[index + 1];
+  if (next === undefined || next.trim() === "" || next.startsWith("-")) {
+    throw new Error(`Missing value for ${flagName}`);
+  }
+  return next.trim();
+}
+
 export function parseArgs(argv) {
   const args = {
     zip: "",
@@ -74,20 +105,26 @@ export function parseArgs(argv) {
     } else if (token === "--json") {
       args.json = true;
     } else if (token === "--zip") {
-      args.zip = (argv[i + 1] || "").trim();
+      args.zip = readRequiredFlagValue(argv, i, "--zip");
       i += 1;
     } else if (token.startsWith("--zip=")) {
-      args.zip = token.slice("--zip=".length).trim();
+      const value = token.slice("--zip=".length).trim();
+      if (!value) throw new Error("Missing value for --zip");
+      args.zip = value;
     } else if (token === "--address") {
-      args.address = (argv[i + 1] || "").trim();
+      args.address = readRequiredFlagValue(argv, i, "--address");
       i += 1;
     } else if (token.startsWith("--address=")) {
-      args.address = token.slice("--address=".length).trim();
+      const value = token.slice("--address=".length).trim();
+      if (!value) throw new Error("Missing value for --address");
+      args.address = value;
     } else if (token === "--chamber") {
-      args.chamber = (argv[i + 1] || "").trim().toLowerCase();
+      args.chamber = readRequiredFlagValue(argv, i, "--chamber").toLowerCase();
       i += 1;
     } else if (token.startsWith("--chamber=")) {
-      args.chamber = token.slice("--chamber=".length).trim().toLowerCase();
+      const value = token.slice("--chamber=".length).trim().toLowerCase();
+      if (!value) throw new Error("Missing value for --chamber");
+      args.chamber = value;
     } else {
       throw new Error(`Unknown argument: ${token}`);
     }
@@ -174,9 +211,19 @@ export function parseCsv(text) {
 }
 
 export function extractZip(text) {
-  if (!text) return "";
-  const match = String(text).match(/\b(\d{5})(?:-\d{4})?\b/);
-  return match ? match[1] : "";
+  if (!text) return null;
+  const value = String(text).trim();
+  if (!value) return null;
+
+  const stateZipMatches = [
+    ...value.matchAll(/\b[A-Z]{2}(?:,\s*|\s+)(\d{5})(?:-\d{4})?\b/gi),
+  ];
+  if (stateZipMatches.length > 0) {
+    return stateZipMatches[stateZipMatches.length - 1][1];
+  }
+
+  const trailingMatch = value.match(/(?:^|[,\s])(\d{5})(?:-\d{4})?\s*$/);
+  return trailingMatch ? trailingMatch[1] : null;
 }
 
 export function normalizeDistrictNumber(raw) {
@@ -206,8 +253,14 @@ export function normalizeStateDistrict(raw) {
   if (raw === null || raw === undefined) return "";
   const trimmed = String(raw).trim();
   if (!trimmed) return "";
-  if (/^Z+$/i.test(trimmed) || /^not defined$/i.test(trimmed)) return "";
+  if (/^Z+$/i.test(trimmed) || /not defined/i.test(trimmed)) return "";
   return trimmed.replace(/^0+(?=.)/, "");
+}
+
+function stripWardPrefix(value) {
+  return String(value || "")
+    .trim()
+    .replace(/^ward\s+/i, "");
 }
 
 function stateDistrictsMatch(target, candidate) {
@@ -215,13 +268,37 @@ function stateDistrictsMatch(target, candidate) {
   const tRaw = String(target).trim().toLowerCase();
   const cRaw = String(candidate).trim().toLowerCase();
   if (tRaw === cRaw) return true;
-  const tNorm = normalizeStateDistrict(target).toLowerCase();
-  const cNorm = normalizeStateDistrict(candidate).toLowerCase();
+  const tNorm = normalizeStateDistrict(stripWardPrefix(target)).toLowerCase();
+  const cNorm = normalizeStateDistrict(stripWardPrefix(candidate)).toLowerCase();
   return Boolean(tNorm && cNorm && tNorm === cNorm);
 }
 
 function extractCensusStateDistrict(entry, codeKeys) {
   if (!entry || typeof entry !== "object") return null;
+
+  for (const key of codeKeys) {
+    const codeVal = entry[key];
+    if (codeVal !== undefined && codeVal !== null) {
+      const str = String(codeVal).trim();
+      if (/^Z+$/i.test(str) || /not defined/i.test(str)) {
+        return null;
+      }
+    }
+  }
+
+  if (
+    /not defined/i.test(String(entry.NAME || "")) ||
+    /not defined/i.test(String(entry.BASENAME || ""))
+  ) {
+    return null;
+  }
+
+  if (typeof entry.GEOID === "string" && entry.GEOID.length >= 4) {
+    if (/^Z+$/i.test(entry.GEOID.slice(2).trim())) {
+      return null;
+    }
+  }
+
   const candidates = [entry.BASENAME, ...codeKeys.map((k) => entry[k])];
   for (const val of candidates) {
     const normalized = normalizeStateDistrict(val);
@@ -246,17 +323,47 @@ export function normalizeHostname(urlString) {
   }
 }
 
+export function isOfficialStateLegislatureHost(host) {
+  const h = String(host || "")
+    .toLowerCase()
+    .replace(/^www\./, "");
+  if (!h) return false;
+  if (h.endsWith(".gov")) return true;
+  if (/\.state\.[a-z]{2}\.us$/.test(h)) return true;
+  if (
+    /(?:^|\.)(?:leg|legis|legislature|house|senate|assembly|capitol|generalassembly|gencourt)\.[a-z]{2}\.us$/.test(
+      h,
+    )
+  ) {
+    return true;
+  }
+  for (const official of OFFICIAL_STATE_LEG_HOSTS) {
+    if (h === official || h.endsWith(`.${official}`)) return true;
+  }
+  return false;
+}
+
 export function selectOfficialWebsite(linksStr) {
   const urls = String(linksStr || "")
     .split(";")
     .map((u) => u.trim())
     .filter((u) => /^https?:\/\//i.test(u));
   if (urls.length === 0) return "";
-  const govUrl = urls.find((u) => {
-    const host = normalizeHostname(u);
-    return host.endsWith(".gov");
-  });
-  return govUrl || urls[0];
+  const govUrl = urls.find((u) => normalizeHostname(u).endsWith(".gov"));
+  if (govUrl) return govUrl;
+  const officialLegUrl = urls.find((u) =>
+    isOfficialStateLegislatureHost(normalizeHostname(u)),
+  );
+  return officialLegUrl || "";
+}
+
+export function getStateLowerTitle(state) {
+  const st = String(state || "")
+    .trim()
+    .toUpperCase();
+  if (DELEGATE_LOWER_STATES.has(st)) return "State Del.";
+  if (ASSEMBLY_LOWER_STATES.has(st)) return "Assemblymember";
+  return "State Rep.";
 }
 
 export function parseCensusResponse(data) {
@@ -281,6 +388,11 @@ export function parseCensusResponse(data) {
   if (!state || !cdEntry) {
     return null;
   }
+
+  const congressMatch = String(cdKey || "").match(/(\d+)/);
+  const congressNumber = congressMatch
+    ? Number.parseInt(congressMatch[1], 10)
+    : null;
 
   const cdFieldKey = Object.keys(cdEntry).find((key) => /^CD\d+$/i.test(key));
   let rawDistrict = cdFieldKey ? cdEntry[cdFieldKey] : "";
@@ -315,6 +427,7 @@ export function parseCensusResponse(data) {
     districtCode: formatDistrictCode(state, districtNumber),
     matchedAddress: first.matchedAddress || "",
     congressLabel: cdKey,
+    congressNumber,
     stateDistricts,
   };
 }
@@ -393,7 +506,9 @@ export function normalizeLegislator(legislator, officeMap = new Map()) {
   }));
 
   const url = term.url || "";
-  const contactForm = term.contact_form || (url ? `${url.replace(/\/$/, "")}/contact` : "");
+  const contactForm = term.contact_form || "";
+  const guessedContactUrl =
+    !contactForm && url ? `${url.replace(/\/$/, "")}/contact` : "";
 
   return {
     bioguide,
@@ -410,6 +525,7 @@ export function normalizeLegislator(legislator, officeMap = new Map()) {
     office: term.office || term.address || "",
     url,
     contactForm,
+    guessedContactUrl,
     districtOffices,
   };
 }
@@ -485,15 +601,21 @@ export function matchLegislators({
 export function normalizeStateLegislator(row, state) {
   const rawChamber = String(row.current_chamber || "").trim().toLowerCase();
   const isLower = rawChamber === "lower";
+  const st = String(state || "").toUpperCase();
   const website = selectOfficialWebsite(row.links);
+  const title = isLower
+    ? getStateLowerTitle(st)
+    : st === "DC" && rawChamber === "legislature"
+      ? "Councilmember"
+      : "State Sen.";
   return {
     id: String(row.id || "").trim(),
     level: "state",
     chamber: isLower ? "state-house" : "state-senate",
-    title: isLower ? "State Rep." : "State Sen.",
+    title,
     name: String(row.name || "").trim(),
     party: String(row.current_party || "").trim(),
-    state: String(state || "").toUpperCase(),
+    state: st,
     district: String(row.current_district || "").trim(),
     email: String(row.email || "").trim(),
     phone: String(row.capitol_voice || row.district_voice || "").trim(),
@@ -561,17 +683,7 @@ export function filterResultByChamber(result, chamber = "all") {
   };
 }
 
-async function fetchJson(url, fetchImpl) {
-  const res = await fetchImpl(url, {
-    headers: { Accept: "application/json", "User-Agent": "contact-congress-cli/1.0" },
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} fetching ${url}`);
-  }
-  return res.json();
-}
-
-async function fetchText(url, fetchImpl, timeoutMs = 0) {
+async function fetchJson(url, fetchImpl, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
   const controller = timeoutMs > 0 ? new AbortController() : null;
   const timer =
     controller && timeoutMs > 0
@@ -580,7 +692,31 @@ async function fetchText(url, fetchImpl, timeoutMs = 0) {
 
   try {
     const options = {
-      headers: { "User-Agent": "contact-congress-cli/1.0" },
+      headers: { Accept: "application/json", "User-Agent": "political-ai-cli/1.0" },
+    };
+    if (controller) {
+      options.signal = controller.signal;
+    }
+    const res = await fetchImpl(url, options);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching ${url}`);
+    }
+    return await res.json();
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function fetchText(url, fetchImpl, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
+  const controller = timeoutMs > 0 ? new AbortController() : null;
+  const timer =
+    controller && timeoutMs > 0
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+
+  try {
+    const options = {
+      headers: { "User-Agent": "political-ai-cli/1.0" },
     };
     if (controller) {
       options.signal = controller.signal;
@@ -600,9 +736,11 @@ export async function lookupCongress({
   address = "",
   chamber = "all",
   fetchImpl = globalThis.fetch,
+  now = new Date(),
 }) {
   const cleanAddress = String(address || "").trim();
-  const cleanZip = extractZip(zip) || extractZip(cleanAddress);
+  const inputZip = extractZip(zip) || extractZip(cleanAddress);
+  const cleanZip = inputZip || "";
   const normalizedChamber = String(chamber || "all").trim().toLowerCase();
 
   if (!VALID_CHAMBERS.includes(normalizedChamber)) {
@@ -615,6 +753,43 @@ export async function lookupCongress({
     throw new Error("Provide either --zip <5-digit> or --address <full address>.");
   }
 
+  const wantsFederal =
+    normalizedChamber === "all" ||
+    normalizedChamber === "federal" ||
+    normalizedChamber === "house" ||
+    normalizedChamber === "senate";
+  const wantsState =
+    normalizedChamber === "all" ||
+    normalizedChamber === "state" ||
+    normalizedChamber === "state-house" ||
+    normalizedChamber === "state-senate";
+
+  if (wantsState && !wantsFederal && !cleanAddress) {
+    return filterResultByChamber(
+      {
+        query: {
+          address: null,
+          zip: cleanZip || null,
+          chamber: normalizedChamber,
+        },
+        source: "zip-only",
+        matchedAddress: null,
+        congressLabel: null,
+        note: 'State legislative districts require a full street address. Pass --address "STREET, CITY, STATE ZIP" to look up state legislators.',
+        state: "",
+        districts: [],
+        multipleDistricts: false,
+        representatives: [],
+        senators: [],
+        capitolSwitchboard: CAPITOL_SWITCHBOARD,
+        stateDistricts: { lower: null, upper: null },
+        stateRepresentatives: [],
+        stateSenators: [],
+      },
+      normalizedChamber,
+    );
+  }
+
   let source = "";
   let matchedAddress = "";
   let congressLabel = "";
@@ -625,17 +800,25 @@ export async function lookupCongress({
   let stateDistricts = { lower: null, upper: null };
   const notes = [];
 
-  const [legislators, districtOffices] = await Promise.all([
-    fetchJson(LEGISLATORS_CURRENT_URL, fetchImpl),
-    fetchJson(DISTRICT_OFFICES_URL, fetchImpl).catch(() => []),
-  ]);
+  const [legislators, districtOffices] = wantsFederal
+    ? await Promise.all([
+        fetchJson(LEGISLATORS_CURRENT_URL, fetchImpl),
+        fetchJson(DISTRICT_OFFICES_URL, fetchImpl).catch(() => []),
+      ])
+    : [[], []];
 
   if (cleanAddress) {
     const censusUrl =
       `${CENSUS_GEOCODER_URL}?address=${encodeURIComponent(cleanAddress)}` +
       `&benchmark=Public_AR_Current&vintage=Current_Current&format=json`;
-    const censusData = await fetchJson(censusUrl, fetchImpl);
-    const parsed = parseCensusResponse(censusData);
+    let parsed = null;
+    let censusError = null;
+    try {
+      const censusData = await fetchJson(censusUrl, fetchImpl);
+      parsed = parseCensusResponse(censusData);
+    } catch (err) {
+      censusError = err;
+    }
 
     if (parsed) {
       source = "census-geocoder";
@@ -644,9 +827,55 @@ export async function lookupCongress({
       matchedAddress = parsed.matchedAddress;
       congressLabel = parsed.congressLabel;
       stateDistricts = parsed.stateDistricts || { lower: null, upper: null };
-    } else if (cleanZip) {
+
+      const matchedZip = extractZip(parsed.matchedAddress);
+      if (inputZip && matchedZip && inputZip !== matchedZip) {
+        notes.push(
+          `Census Geocoder matched ZIP ${matchedZip} instead of input ZIP ${inputZip} (${parsed.matchedAddress}). Double-check the street address.`,
+        );
+      }
+
+      const sittingCongress = getSittingCongressNumber(now);
+      if (
+        wantsFederal &&
+        parsed.congressNumber &&
+        parsed.congressNumber !== sittingCongress
+      ) {
+        const sittingUrl =
+          `${CENSUS_GEOCODER_URL}?address=${encodeURIComponent(cleanAddress)}` +
+          `&benchmark=Public_AR_Current&vintage=ACS2024_Current&format=json`;
+        try {
+          const sittingData = await fetchJson(sittingUrl, fetchImpl);
+          const parsedSitting = parseCensusResponse(sittingData);
+          if (parsedSitting && parsedSitting.congressNumber === sittingCongress) {
+            state = parsedSitting.state || state;
+            districts = [parsedSitting.districtCode];
+            congressLabel = parsedSitting.congressLabel;
+          }
+        } catch {
+          notes.push(
+            `Census Geocoder returned ${parsed.congressLabel} while the sitting Congress is the ${sittingCongress}th; fallback vintage lookup failed.`,
+          );
+        }
+      }
+    } else if (!wantsFederal) {
+      const reason = censusError
+        ? `Census Geocoder request failed (${censusError.name === "AbortError" ? "request timed out" : censusError.message})`
+        : `Census Geocoder found no match for "${cleanAddress}"`;
       notes.push(
-        "Census Geocoder returned no exact address match. Fell back to 5-digit ZIP lookup.",
+        `${reason}. State legislative districts require a matched street address; check the street address and try again.`,
+      );
+      source = "census-geocoder-miss";
+    } else if (cleanZip) {
+      const reason = censusError
+        ? `Census Geocoder request failed (${censusError.name === "AbortError" ? "request timed out" : censusError.message})`
+        : "Census Geocoder returned no exact address match";
+      notes.push(`${reason}. Fell back to 5-digit ZIP lookup for ${cleanZip}.`);
+    } else if (censusError) {
+      const reason =
+        censusError.name === "AbortError" ? "request timed out" : censusError.message;
+      throw new Error(
+        `Census Geocoder request failed (${reason}) and no 5-digit ZIP code was available for fallback.`,
       );
     } else {
       throw new Error(
@@ -655,7 +884,7 @@ export async function lookupCongress({
     }
   }
 
-  if (!source && cleanZip) {
+  if (!source && cleanZip && wantsFederal) {
     const ziplookUrl = `${HOUSE_ZIPLOOK_URL}?ZIP=${encodeURIComponent(cleanZip)}`;
     const html = await fetchText(ziplookUrl, fetchImpl);
     const parsedZip = parseZiplookHtml(html);
@@ -675,23 +904,27 @@ export async function lookupCongress({
     }
   }
 
-  const matched = matchLegislators({
-    state,
-    districts,
-    houseHosts,
-    multipleDistricts,
-    legislators,
-    districtOffices,
-  });
+  const matched = wantsFederal
+    ? matchLegislators({
+        state,
+        districts,
+        houseHosts,
+        multipleDistricts,
+        legislators,
+        districtOffices,
+      })
+    : {
+        state: state ? String(state).toUpperCase() : "",
+        districts: [...new Set(districts.map((d) => String(d).toUpperCase()))].sort(),
+        multipleDistricts: false,
+        representatives: [],
+        senators: [],
+        capitolSwitchboard: CAPITOL_SWITCHBOARD,
+      };
 
   let stateRepresentatives = [];
   let stateSenators = [];
   const resolvedState = matched.state || state;
-  const wantsState =
-    normalizedChamber === "all" ||
-    normalizedChamber === "state" ||
-    normalizedChamber === "state-house" ||
-    normalizedChamber === "state-senate";
 
   if (
     wantsState &&
@@ -710,7 +943,10 @@ export async function lookupCongress({
       stateRepresentatives = stateMatched.stateRepresentatives;
       stateSenators = stateMatched.stateSenators;
     } catch (err) {
-      const reason = err?.name === "AbortError" ? "request timed out" : err?.message || "request failed";
+      const reason =
+        err?.name === "AbortError"
+          ? "request timed out"
+          : err?.message || "request failed";
       notes.push(
         `State legislative lookup unavailable (${reason}). Returning federal officials only.`,
       );
@@ -783,7 +1019,14 @@ export function formatTable(result) {
     lines.push(`${m.title} ${m.name} [${m.party}]${districtPart}`);
     lines.push(`  DC Phone:     ${m.phone || "N/A"}`);
     lines.push(`  DC Office:    ${m.office || "N/A"}`);
-    lines.push(`  Contact Form: ${m.contactForm || m.url || "N/A"}`);
+    if (m.contactForm) {
+      lines.push(`  Contact Form: ${m.contactForm}`);
+    } else if (m.guessedContactUrl) {
+      lines.push(`  Website:      ${m.url || "N/A"}`);
+      lines.push(`  Contact Form: ${m.guessedContactUrl} (guessed)`);
+    } else {
+      lines.push(`  Website:      ${m.url || "N/A"}`);
+    }
     if (m.districtOffices && m.districtOffices.length > 0) {
       const localPhones = m.districtOffices
         .filter((o) => o.phone)
@@ -800,13 +1043,13 @@ export function formatTable(result) {
     lines.push("");
     lines.push(`${m.title} ${m.name} [${m.party}] (${m.state} ${label} District ${m.district})`);
     if (m.email) {
-      lines.push(`  Email:        ${m.email}`);
+      lines.push(`  Published Email: ${m.email}`);
     }
-    lines.push(`  Phone:        ${m.phone || "N/A"}`);
+    lines.push(`  Phone:           ${m.phone || "N/A"}`);
     if (m.office) {
-      lines.push(`  Office:       ${m.office}`);
+      lines.push(`  Office:          ${m.office}`);
     }
-    lines.push(`  Website:      ${m.website || "N/A"}`);
+    lines.push(`  Website:         ${m.website || "N/A"}`);
   };
 
   if (showHouse) {

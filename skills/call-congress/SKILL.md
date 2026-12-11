@@ -20,7 +20,11 @@ Ask only for what the user has not already given:
 5. Delivery mode. Offer autonomous delivery (`deliver`) where the AI speaks the approved message, or warm transfer (`warm-transfer`) where the AI navigates menus, waits on hold, and connects the user's phone once a live staffer picks up. If the user chooses `warm-transfer`, collect their callback phone number.
 6. Which offices to call (U.S. House Representative, U.S. Senators, State House Representative, State Senator, or all matching offices).
 
+Wait for all required answers from the user before running `scripts/lookup-congress.mjs` or opening directories.
+
 ## Step 2. Look up exact offices
+
+Before calling state legislators on a federal bill, check whether the ask fits state offices. If the user named a federal bill and asked to call state legislators too, flag that clearly and ask whether to contact federal offices only or adjust the message for state policy.
 
 Run `scripts/lookup-congress.mjs` when shell access is available. Passing `--address` resolves the U.S. House of Representatives, U.S. Senate, State House of Representatives, and State Senate in one command:
 
@@ -42,9 +46,11 @@ Or look up federal Congress by ZIP code if the user did not share a street addre
 node scripts/lookup-congress.mjs --zip 23220 --json
 ```
 
-If the result sets `multipleDistricts: true`, or if the user wants to reach their State House Representative or State Senator, ask for their street address.
+If the result sets `multipleDistricts: true`, or if the user wants to reach their State House Representative or State Senator, ask for their street address. If a state legislator has no phone number in lookup results, check their official legislature page rather than guessing.
 
-If shell access is unavailable, look up the U.S. House Representative at `https://www.house.gov/representatives/find-your-representative`, U.S. Senators at `https://www.senate.gov/senators/senators-contact.htm`, and state legislators at `https://openstates.org/find_your_legislator/`. Use the U.S. Capitol Switchboard at `(202) 224-3121` if a federal office direct line is unreachable.
+If shell access is unavailable, look up the U.S. House Representative at `https://www.house.gov/representatives/find-your-representative`, U.S. Senators at `https://www.senate.gov/senators/senators-contact.htm`, and state legislators at `https://pluralpolicy.com/find-your-legislator/`. Use the U.S. Capitol Switchboard at `(202) 224-3121` if a federal office direct line is unreachable.
+
+Follow this accuracy rule without exception. Every representative name, phone number, email address, and contact URL must come from `lookup-congress.mjs` or an official page you opened in this conversation. Never recall or guess contact info from memory. If you cannot look it up, say so clearly, share `house.gov`, `senate.gov`, `pluralpolicy.com/find-your-legislator`, and the U.S. Capitol Switchboard `(202) 224-3121`, and ask the user to paste back what they find.
 
 Present the matching officials, their Washington D.C. or state capitol phone numbers, and any local district office phone numbers.
 
@@ -56,20 +62,21 @@ Every script must contain three elements:
 
 1. Clear AI disclosure at the start:
    `Hello, I am an AI assistant calling on behalf of [Name], a constituent from [City, State ZIP].`
+   If `--save-transcript` is enabled, include `This call may be transcribed for the constituent's records.` right after the disclosure.
 2. Constituent verification details, meaning full name plus city, state, and ZIP code (or street address if requested by the office).
 3. One clear position on one bill or topic, in the user's own words.
 
 Show the user:
 
 - Each target official and exact phone number to dial.
-- The delivery mode (`deliver` or `warm-transfer`).
+- The delivery mode (`deliver` or `warm-transfer`) and whether transcript saving is enabled.
 - The exact spoken script.
 
 STOP here. Do not place any call until the user explicitly approves the script and target phone numbers.
 
-## Step 4. Place the call
+## Step 4. Place the calls sequentially
 
-Use `scripts/call-congress.mjs` if telephony credentials are configured, or use whatever native voice and telephony tool your runtime provides.
+Use `scripts/call-congress.mjs` with the zero-dependency `vapi` CLI provider when `VAPI_API_KEY` and `VAPI_PHONE_NUMBER_ID` are configured, or use whatever native voice and telephony tool your runtime provides.
 
 Preview the call plan first with `--dry-run`:
 
@@ -77,8 +84,8 @@ Preview the call plan first with `--dry-run`:
 node scripts/call-congress.mjs \
   --provider vapi \
   --mode deliver \
-  --to "+12022256365" \
-  --rep "Rep. Jennifer McClellan" \
+  --to "+12025550100" \
+  --rep "Rep. Jane Smith" \
   --name "Jane Doe" \
   --location "Richmond, VA 23220" \
   --topic "H.R. 1234" \
@@ -86,27 +93,34 @@ node scripts/call-congress.mjs \
   --dry-run
 ```
 
-Once the user confirms, run the same command with `--confirm-script` and without `--dry-run`. Supported providers:
+Once the user confirms, run the same command with `--confirm-script` and without `--dry-run`. Useful flags:
 
-- `--provider vapi` (requires `VAPI_API_KEY` and `VAPI_PHONE_NUMBER_ID`).
-- `--provider twilio-openai` (requires `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER`, `OPENAI_API_KEY`, `--public-url`, and the `ws` npm package).
-- `--provider twilio-gemini` (requires `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER`, `GEMINI_API_KEY`, `--public-url`, and the `ws` npm package).
+- `--provider vapi` requires `VAPI_API_KEY` and `VAPI_PHONE_NUMBER_ID` and uses built-in Node.js `fetch` with zero external packages.
+- `--lookup-json <path>` verifies that `--to` matches an office phone number returned by `lookup-congress.mjs --json` before dialing.
+- `--mode warm-transfer --user-phone "+15551234567"` waits on hold and connects the user once a live office staffer agrees.
+- `--save-transcript` opts in to saving a JSON transcript in `--log-dir` and adds upfront transcription disclosure to the spoken script. Leave it off by default to respect all-party-consent recording and transcription laws.
 
-For warm transfer, add `--mode warm-transfer --user-phone "+15551234567"`.
+Loop sequentially across every selected office:
+
+- Call one office at a time until every selected office has been attempted.
+- Dial the Washington D.C. or state capitol line first. If that line is busy or its voicemail box is full, try a local district office phone number from Step 2.
+- If one office call fails or goes unanswered, record the result and continue calling the remaining selected offices.
+- If the user chose `warm-transfer` for multiple offices, remind them to stay near their phone because calls happen one after another.
 
 Follow [references/call-protocol.md](references/call-protocol.md) during every call:
 
 - Stay completely silent during hold music and periodic "all lines are busy" recordings.
-- Use DTMF digits to pick constituent opinions, the Washington D.C. office, or voicemail. Avoid press and scheduling extensions.
+- Use DTMF digits to pick constituent opinions, the Washington D.C. or state capitol office, or voicemail. Never choose press inquiries, media, scheduling, or tours.
+- In warm-transfer mode, ask `"May I connect them now?"` and wait for permission before bridging the user's phone.
 - Wait for the tone before leaving a voicemail.
 - Never impersonate a human or improvise policy stances outside the approved script.
 
 ## Step 5. Report the outcome
 
-After each call completes, report back to the user:
+After all selected calls finish, report back to the user with a summary table covering every office:
 
 - Office called and phone number dialed.
 - Call outcome (live staffer answered, voicemail left, warm transfer completed, busy, or unanswered).
 - Whether the staffer confirmed logging the constituent's name, ZIP code, and position.
-- Path to the saved JSON transcript file from `--log-dir`.
-- If the D.C. line failed or its mailbox was full, offer to try the nearest district or state office phone number from Step 2.
+- Path to the saved JSON transcript file if `--save-transcript` was enabled.
+- Any offices that still need follow-up or a written message.
